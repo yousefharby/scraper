@@ -6,6 +6,12 @@
   "durable_objects": { "bindings": [{ "name": "QUOTA", "class_name": "Quota" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Quota"] }],
   "observability": { "enabled": true },
-  // عدد مرات البحث المسموحة. "تحميل المزيد" بتتحسب مرة.
-  "vars": { "PER_PERSON_PER_DAY": "15", "TOTAL_PER_DAY": "60" }
+  "vars": {
+    // من غير كود: عدد الأماكن في البحث، وعدد مرات البحث للشخص وللموقع كله في اليوم
+    "FREE_RESULTS": "10",
+    "FREE_PER_PERSON_PER_DAY": "3",
+    "FREE_TOTAL_PER_DAY": "40",
+    // بكود: عدد مرات البحث لكل كود في اليوم
+    "PER_CODE_PER_DAY": "40"
+  }
 }
