@@ -16,25 +16,41 @@ export default {
     const q = typeof b?.q === 'string' ? b.q.trim().slice(0, 100) : ''
     const page = Number.isInteger(b?.page) && b.page >= 1 && b.page <= 10 ? b.page : 0
     if (!q || !page) return json({ error: 'bad_request' }, 400)
+    const zoom = Number.isInteger(b.zoom) && b.zoom >= 10 && b.zoom <= 18 ? b.zoom : 15
     const near = Number.isFinite(b.lat) && Number.isFinite(b.lng) && Math.abs(b.lat) <= 90 && Math.abs(b.lng) <= 180
     const area = typeof b.area === 'string' ? b.area.trim().slice(0, 100) : ''
-    const body = near
-      ? { q, ll: `@${b.lat.toFixed(6)},${b.lng.toFixed(6)},14z`, gl: 'eg', hl: 'ar', page }
-      : { q: `${q} ${area || 'Cairo, Egypt'}`, gl: 'eg', hl: 'ar', page }
+    const at = (lat, lng) => ({ q, ll: `@${lat.toFixed(6)},${lng.toFixed(6)},${zoom}z`, gl: 'eg', hl: 'ar', page })
 
     const quota = env.QUOTA.get(env.QUOTA.idFromName('all'))
     const ip = req.headers.get('CF-Connecting-IP') || 'unknown'
     const over = await quota.take(ip, Number(env.PER_PERSON_PER_DAY) || 15, Number(env.TOTAL_PER_DAY) || 60)
     if (over) return json({ error: over }, 429)
 
+    const serper = (path, body) => fetch((env.SERPER_URL || 'https://google.serper.dev') + path, {
+      method: 'POST',
+      headers: { 'X-API-KEY': env.SERPER_API_KEY.trim(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    })
     try {
-      const res = await fetch((env.SERPER_URL || 'https://google.serper.dev') + (near ? '/maps' : '/places'), {
-        method: 'POST',
-        headers: { 'X-API-KEY': env.SERPER_API_KEY.trim(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15000),
-      })
-      if (res.ok) return json({ places: (await res.json()).places ?? [] })
+      let center = near ? { lat: b.lat, lng: b.lng } : null, res
+      if (!center) {
+        // Turn a typed area into a point, so results come sorted by distance and with photos.
+        const where = area || 'Cairo, Egypt'
+        center = await quota.place(where)
+        if (!center) {
+          res = await serper('/places', { q: where, gl: 'eg', hl: 'ar' })
+          if (res.ok) {
+            const pts = ((await res.json()).places ?? []).filter(p => Number.isFinite(p.latitude) && Number.isFinite(p.longitude))
+            const mid = k => pts.map(p => p[k]).sort((x, y) => x - y)[pts.length >> 1]
+            if (!pts.length) return json({ places: [] })
+            center = { lat: mid('latitude'), lng: mid('longitude') }
+            await quota.savePlace(where, center)
+          }
+        }
+      }
+      if (center) res = await serper('/maps', at(center.lat, center.lng))
+      if (res.ok) return json({ places: (await res.json()).places ?? [], center })
       const text = await res.text()
       console.error('Serper', res.status, text.slice(0, 200))
       await quota.giveBack(ip)
@@ -59,6 +75,8 @@ export class Quota extends DurableObject {
     await s.put({ ['ip:' + ip]: mine + 1, all: all + 1 })
     return ''
   }
+  async place(name) { return (await this.ctx.storage.get('geo:' + name)) ?? null }
+  async savePlace(name, center) { await this.ctx.storage.put('geo:' + name, center) }
   async giveBack(ip) {
     const s = this.ctx.storage, mine = (await s.get('ip:' + ip)) ?? 0, all = (await s.get('all')) ?? 0
     await s.put({ ['ip:' + ip]: Math.max(0, mine - 1), all: Math.max(0, all - 1) })
