@@ -1,0 +1,11 @@
+{
+  "name": "yousefs-scraper",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "assets": { "directory": "./public" },
+  "durable_objects": { "bindings": [{ "name": "QUOTA", "class_name": "Quota" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Quota"] }],
+  "observability": { "enabled": true },
+  // عدد مرات البحث المسموحة. "تحميل المزيد" بتتحسب مرة.
+  "vars": { "PER_PERSON_PER_DAY": "15", "TOTAL_PER_DAY": "60" }
+}
