@@ -7,11 +7,10 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Quota"] }],
   "observability": { "enabled": true },
   "vars": {
-    // من غير كود: عدد الأماكن في البحث، وعدد مرات البحث للشخص وللموقع كله في اليوم
-    "FREE_RESULTS": "10",
-    "FREE_PER_PERSON_PER_DAY": "3",
+    // من غير كود: كل دوسة 5 أماكن، و3 دوسات في اليوم. دي حدود الأمان فوقهم.
+    "FREE_PER_IP_PER_DAY": "45",
     "FREE_TOTAL_PER_DAY": "40",
-    // بكود: عدد مرات البحث لكل كود في اليوم
+    // عدد مرات البحث في اليوم لكل كود متباع. كود الأدمن من غير حد.
     "PER_CODE_PER_DAY": "40"
   }
 }

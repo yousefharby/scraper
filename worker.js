@@ -2,6 +2,9 @@ import { DurableObject } from 'cloudflare:workers'
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
 const LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+// Without a code: 5 places per press, 3 presses a day, so 15 places.
+const PER_PRESS = 5, PRESSES = 3
+const slim = p => ({ title: p.title, address: p.address, latitude: p.latitude, longitude: p.longitude, rating: p.rating, ratingCount: p.ratingCount, type: p.type, website: p.website, phoneNumber: p.phoneNumber, thumbnailUrl: p.thumbnailUrl, cid: p.cid })
 const cleanCode = v => (typeof v === 'string' ? v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20) : '')
 
 async function same(a, b) {
@@ -27,6 +30,7 @@ export default {
     const codes = env.QUOTA.get(env.QUOTA.idFromName('codes'))
     const ip = req.headers.get('CF-Connecting-IP') || 'unknown'
     const perCode = Number(env.PER_CODE_PER_DAY) || 40
+    const teamCode = cleanCode(env.TEAM_CODE || 'admin')
 
     if (url.pathname === '/api/admin') {
       if (!env.ADMIN_KEY || env.ADMIN_KEY.length < 8) return json({ error: 'setup' }, 503)
@@ -39,24 +43,38 @@ export default {
 
     // Every code is checked here, never in the page.
     const code = cleanCode(b.code)
-    if (code || url.pathname === '/api/code') {
-      if (await quota.tooManyWrong(ip)) return json({ error: 'locked' }, 429)
-      if (!code || !(await codes.valid(code))) { await quota.wrong(ip); return json({ error: 'bad_code' }, 403) }
+    const owner = code === teamCode
+    if (owner && url.pathname === '/api/code') return json({ ok: true })
+    if (!owner && (code || url.pathname === '/api/code')) {
+      if (!code || !(await codes.valid(code))) return json({ error: 'bad_code' }, 403)
       if (url.pathname === '/api/code') return json({ ok: true, perDay: perCode })
     }
 
     if (!env.SERPER_API_KEY) return json({ error: 'setup' }, 503)
     const q = typeof b.q === 'string' ? b.q.trim().slice(0, 100) : ''
-    // Visitors without a code get one fixed ring; wider rings need a code.
-    const page = !code ? 1 : Number.isInteger(b.page) && b.page >= 1 && b.page <= 10 ? b.page : 0
-    if (!q || !page) return json({ error: 'bad_request' }, 400)
-    const zoom = code && Number.isInteger(b.zoom) && b.zoom >= 10 && b.zoom <= 18 ? b.zoom : 15
+    const whole = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi
+    if (!q || (code ? !whole(b.page, 1, 10) : !whole(b.step, 0, PRESSES - 1))) return json({ error: 'bad_request' }, 400)
     const near = Number.isFinite(b.lat) && Number.isFinite(b.lng) && Math.abs(b.lat) <= 90 && Math.abs(b.lng) <= 180
     const area = typeof b.area === 'string' ? b.area.trim().slice(0, 100) : ''
 
-    const over = code ? await codes.use(code, perCode) : await quota.take(ip, Number(env.FREE_PER_PERSON_PER_DAY) || 3, Number(env.FREE_TOTAL_PER_DAY) || 40)
-    if (over) return json({ error: over }, 429)
-    const giveBack = () => (code ? codes.unuse(code) : quota.giveBack(ip))
+    // A browser id counts presses; the IP is only a loose backstop, since phones on one network share it.
+    const known = (req.headers.get('Cookie') || '').match(/(?:^|;\s*)vid=([\w-]{36})(?:;|$)/)?.[1]
+    const vid = known || crypto.randomUUID()
+    const reply = (data, status) => {
+      const res = json(data, status)
+      if (!known && !code) res.headers.append('Set-Cookie', `vid=${vid}; Path=/api; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`)
+      return res
+    }
+    let left = 0
+    // The owner's code has no limit and is never counted.
+    if (owner) { /* unlimited */ } else if (code) {
+      const over = await codes.use(code, perCode)
+      if (over) return json({ error: over }, 429)
+    } else {
+      left = await quota.press(vid, ip, PRESSES, Number(env.FREE_PER_IP_PER_DAY) || 45)
+      if (left < 0) return reply({ error: 'user_limit' }, 429)
+    }
+    const giveBack = () => (owner ? null : code ? codes.unuse(code) : quota.unpress(vid, ip))
 
     const serper = (path, body) => fetch((env.SERPER_URL || 'https://google.serper.dev') + path, {
       method: 'POST',
@@ -75,20 +93,38 @@ export default {
           if (res.ok) {
             const pts = ((await res.json()).places ?? []).filter(p => Number.isFinite(p.latitude) && Number.isFinite(p.longitude))
             const mid = k => pts.map(p => p[k]).sort((x, y) => x - y)[pts.length >> 1]
-            if (!pts.length) return json({ places: [], free: !code, hidden: 0 })
+            if (!pts.length) return reply({ places: [], free: !code, left })
             center = { lat: mid('latitude'), lng: mid('longitude') }
             await quota.savePlace(where, center)
           }
         }
       }
-      if (center) res = await serper('/maps', { q, ll: `@${center.lat.toFixed(6)},${center.lng.toFixed(6)},${zoom}z`, gl: 'eg', hl: 'ar', page })
-      if (res.ok) {
-        const all = (await res.json()).places ?? []
-        if (code) return json({ places: all, center })
+      const maps = (zoom, page) => serper('/maps', { q, ll: `@${center.lat.toFixed(6)},${center.lng.toFixed(6)},${zoom}z`, gl: 'eg', hl: 'ar', page })
+      if (center && code) {
+        res = await maps(whole(b.zoom, 10, 18) ? b.zoom : 15, b.page)
+        if (res.ok) return json({ places: (await res.json()).places ?? [], center })
+      } else if (center) {
+        // One paid lookup feeds all three presses, and anyone else asking the same thing nearby today.
+        const name = `${q.toLowerCase()}|${center.lat.toFixed(3)}|${center.lng.toFixed(3)}`
         const flat = Math.cos(center.lat * Math.PI / 180)
         const far = p => (Number.isFinite(p.latitude) && Number.isFinite(p.longitude) ? Math.hypot(p.latitude - center.lat, (p.longitude - center.lng) * flat) : 999)
-        const max = Number(env.FREE_RESULTS) || 10
-        return json({ places: all.sort((x, y) => far(x) - far(y)).slice(0, max), center, free: true, hidden: Math.max(0, all.length - max) })
+        let had = await quota.results(name)
+        const need = (b.step + 1) * PER_PRESS
+        for (const zoom of [15, 13]) {
+          if (had && (had.list.length >= need || had.zoom <= zoom)) continue
+          if (!(await quota.lookup(Number(env.FREE_TOTAL_PER_DAY) || 40))) {
+            if (had) break
+            await giveBack()
+            return reply({ error: 'day_limit' }, 429)
+          }
+          res = await maps(zoom, 1)
+          if (!res.ok) break
+          const seen = new Set(), list = [...(had?.list ?? []), ...((await res.json()).places ?? []).map(slim)]
+            .filter(p => { const id = p.cid || p.title + p.address; return !seen.has(id) && seen.add(id) }).sort((x, y) => far(x) - far(y))
+          had = { zoom, list }
+          await quota.saveResults(name, had)
+        }
+        if (had) return reply({ places: had.list.slice(b.step * PER_PRESS, need), center, free: true, left })
       }
       const text = await res.text()
       console.error('Serper', res.status, text.slice(0, 200))
@@ -112,18 +148,21 @@ export class Quota extends DurableObject {
     if ((await s.get('day')) !== today()) { await s.deleteAll(); await s.put('day', today()) }
     return s
   }
-  async take(ip, perPerson, total) {
+  /** Presses left after this one, or -1 when the limit was already reached. */
+  async press(vid, ip, max, perIp) {
     const s = await this.fresh()
-    const mine = (await s.get('ip:' + ip)) ?? 0, all = (await s.get('all')) ?? 0
-    if (mine >= perPerson) return 'user_limit'
-    if (all >= total) return 'day_limit'
-    await s.put({ ['ip:' + ip]: mine + 1, all: all + 1 })
-    return ''
+    const mine = (await s.get('v:' + vid)) ?? 0, all = (await s.get('net:' + ip)) ?? 0
+    if (mine >= max || all >= perIp) return -1
+    await s.put({ ['v:' + vid]: mine + 1, ['net:' + ip]: all + 1 })
+    return max - mine - 1
   }
-  async giveBack(ip) {
-    const s = this.ctx.storage, mine = (await s.get('ip:' + ip)) ?? 0, all = (await s.get('all')) ?? 0
-    await s.put({ ['ip:' + ip]: Math.max(0, mine - 1), all: Math.max(0, all - 1) })
+  async unpress(vid, ip) {
+    const s = this.ctx.storage, mine = (await s.get('v:' + vid)) ?? 0, all = (await s.get('net:' + ip)) ?? 0
+    await s.put({ ['v:' + vid]: Math.max(0, mine - 1), ['net:' + ip]: Math.max(0, all - 1) })
   }
+  async lookup(max) { const s = await this.fresh(), n = (await s.get('lookups')) ?? 0; if (n >= max) return false; await s.put('lookups', n + 1); return true }
+  async results(name) { return (await (await this.fresh()).get('res:' + name)) ?? null }
+  async saveResults(name, value) { await this.ctx.storage.put('res:' + name, value) }
   async place(name) { return (await this.ctx.storage.get('geo:' + name)) ?? null }
   async savePlace(name, center) { await this.ctx.storage.put('geo:' + name, center) }
   async tooManyWrong(ip) { return ((await (await this.fresh()).get('bad:' + ip)) ?? 0) >= 15 }
