@@ -93,7 +93,7 @@ export default {
           if (res.ok) {
             const pts = ((await res.json()).places ?? []).filter(p => Number.isFinite(p.latitude) && Number.isFinite(p.longitude))
             const mid = k => pts.map(p => p[k]).sort((x, y) => x - y)[pts.length >> 1]
-            if (!pts.length) return reply({ places: [], free: !code, left })
+            if (!pts.length) { await giveBack(); return reply({ places: [], free: !code, left: left + 1 }) }
             center = { lat: mid('latitude'), lng: mid('longitude') }
             await quota.savePlace(where, center)
           }
